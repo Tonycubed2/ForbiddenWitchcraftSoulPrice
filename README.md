@@ -1,6 +1,6 @@
 # Forbidden Witchcraft - Soul Price
 
-A Skyrim SE/AE SKSE plugin by tonycubed2. An add-on for [Marvellite - Forbidden Witchcraft](https://www.nexusmods.com/skyrimspecialedition/mods/204590), published with the permission of its author. The original mod is required.
+A Skyrim SE/AE SKSE plugin by tonycubed2. [Download on Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/206504). An add-on for [Marvellite - Forbidden Witchcraft](https://www.nexusmods.com/skyrimspecialedition/mods/204590), published with the permission of its author. The original mod is required.
 
 ## What it does
 
