@@ -13,6 +13,12 @@
 //    override. Its executions are 8 casts, 0.09 s apart, each of 1.1 x current health + 8 or more (the last: 20 x health +
 //    1000). Such a run may take only a share of the victim's full health; below that share it kills as before.
 //    The mod already lets go of victims that survive (its "cannot die and is released" path) and forgets them on the next cast.
+// 3. THE CAPTURED SOUL (version 3). A green shield closes around the dying body for a moment, then a green soul leaves it and
+//    flies to the player.
+//     - the shield is an effect shader. "testFadeinFXS" (Skyrim.esm 08A195), a leftover test record, is filled in memory with
+//       the shape of the vanilla ShieldSpellFXS in green. A real record is used, so a save made meanwhile stays valid.
+//     - the soul is Meshes\ForbiddenWitchcraftSoulPrice\Soul.nif (made for this add-on, vanilla textures), spawned with
+//       BSTempEffectParticle::Spawn and moved every frame.
 #include "PCH.h"
 
 #include <SimpleIni.h>
@@ -23,7 +29,7 @@
 #undef GetObject
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 2, 0, 0, 0 },
+	.Version = REL::Version{ 3, 0, 0, 0 },
 	.Name = "ForbiddenWitchcraftSoulPrice"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -79,6 +85,9 @@ namespace
 	std::atomic<int>   s_max{ 100 };
 	std::atomic<float> s_holdSeconds{ 5.0f };
 	std::atomic<bool>  s_capOn{ true };
+	std::atomic<bool>  s_shield{ true };
+	std::atomic<bool>  s_flight{ true };
+	std::atomic<float> s_shieldSeconds{ 1.5f };
 	std::atomic<int>   s_cap{ 50 };       // % of full health
 	std::atomic<int>   s_capBoss{ 25 };
 	std::atomic<int>   s_bossDamage{ 60 };  // % of all the mod's damage
@@ -101,6 +110,9 @@ namespace
 		s_boss = num("Souls", "iSoulsPerBoss", 5, 0, 50);
 		s_max = num("Souls", "iGrimoireHolds", 100, 10, 1000);
 		s_holdSeconds = std::clamp(static_cast<float>(ini.GetDoubleValue("Souls", "fHeldSpellSecondsPerSoul", 5.0)), 1.0f, 60.0f);
+		s_shield = ini.GetBoolValue("Visuals", "bShield", true);
+		s_flight = ini.GetBoolValue("Visuals", "bFlyingSoul", true);
+		s_shieldSeconds = std::clamp(static_cast<float>(ini.GetDoubleValue("Visuals", "fShieldSeconds", 1.5)), 0.5f, 5.0f);
 		s_capOn = ini.GetBoolValue("Damage", "bNoInstantKills", true);
 		s_cap = num("Damage", "iKillingBlowPercent", 50, 5, 100);
 		s_capBoss = num("Damage", "iKillingBlowPercentBoss", 25, 5, 100);
@@ -124,6 +136,9 @@ namespace
 		put("Souls", "iSoulsPerBoss", s_boss);
 		put("Souls", "iGrimoireHolds", s_max);
 		ini.SetDoubleValue("Souls", "fHeldSpellSecondsPerSoul", s_holdSeconds);
+		put("Visuals", "bShield", s_shield);
+		put("Visuals", "bFlyingSoul", s_flight);
+		ini.SetDoubleValue("Visuals", "fShieldSeconds", s_shieldSeconds);
 		put("Damage", "bNoInstantKills", s_capOn);
 		put("Damage", "iKillingBlowPercent", s_cap);
 		put("Damage", "iKillingBlowPercentBoss", s_capBoss);
@@ -391,6 +406,274 @@ namespace
 		return left;
 	}
 
+	// ---------------------------------------------------------------- the captured soul
+	namespace Visual
+	{
+		constexpr auto        kModel = "ForbiddenWitchcraftSoulPrice\\Soul.nif";
+		constexpr int         kTail = 14;          // Tail00 to Tail13 in the model
+		constexpr float       kTailStep = 9.0f;    // game units between two parts of the tail
+		constexpr std::size_t kMaxSouls = 10;
+
+		RE::TESEffectShader* g_shader = nullptr;
+
+		// the times follow the slider, so the shield fades out by itself (main thread)
+		void ApplyShaderTimes()
+		{
+			if (!g_shader) {
+				return;
+			}
+			const float all = s_shieldSeconds;
+			const float in = std::min(0.2f, all * 0.2f);
+			const float out = std::min(0.6f, all * 0.4f);
+			const float full = all - in - out;
+			auto&       d = g_shader->data;
+			d.fillTextureEffectAlphaFadeInTime = d.edgeEffectAlphaFadeInTime = in;
+			d.fillTextureEffectFullAlphaTime = d.edgeEffectFullAlphaTime = full;
+			d.fillTextureEffectAlphaFadeOutTime = d.edgeEffectAlphaFadeOutTime = out;
+			d.particleShaderParticleBirthRampUpTime = in;
+			d.particleShaderFullParticleBirthTime = std::max(0.05f, full - 0.2f);
+			d.particleShaderParticleBirthRampDownTime = 0.2f;
+		}
+
+		void Prepare()
+		{
+			auto* ours = RE::TESForm::LookupByID<RE::TESEffectShader>(0x0008A195);
+			auto* ward = RE::TESForm::LookupByID<RE::TESEffectShader>(0x00056AC9);
+			if (!ours || !ward) {
+				logger::error("vanilla effect shaders not found: no shield");
+				return;
+			}
+			ours->data = ward->data;
+			ours->fillTexture.textureName = "Effects\\DarkSwirls.dds";
+			ours->particleShaderTexture.textureName = "Effects\\ShieldParticles.dds";
+			ours->holesTexture.textureName = "";
+			ours->membranePaletteTexture.textureName = "";
+			ours->particlePaletteTexture.textureName = "";
+			auto& d = ours->data;
+			d.flags = RE::EffectShaderData::Flags::kNone;  // no palette: the colours below are used as they are
+			d.addonModels = nullptr;
+			d.ambientSound = nullptr;
+			d.fillTextureEffectColorKey1 = RE::Color(20, 150, 60, 0);
+			d.fillTextureEffectColorKey2 = RE::Color(60, 255, 120, 0);
+			d.fillTextureEffectColorKey3 = RE::Color(20, 150, 60, 0);
+			d.fillTextureEffectFullAlphaRatio = 0.8f;
+			d.fillTextureEffectPersistentAlphaRatio = 0.0f;
+			d.edgeEffectColor = RE::Color(30, 200, 85, 0);
+			d.edgeEffectFullAlphaRatio = 1.0f;
+			d.edgeEffectPersistentAlphaRatio = 0.0f;
+			d.colorKey1 = RE::Color(60, 255, 130, 0);
+			d.colorKey2 = RE::Color(190, 255, 210, 0);
+			d.colorKey3 = RE::Color(40, 200, 90, 0);
+			g_shader = ours;
+			ApplyShaderTimes();
+		}
+
+		struct Soul
+		{
+			RE::NiPointer<RE::BSTempEffectParticle> effect;
+			RE::ActorHandle                         body;
+			RE::NiPoint3                            start;
+			std::vector<RE::NiPoint3>               path;  // where the head has been, newest last
+			float                                   delay = 0.0f;
+			float                                   waited = 0.0f;
+			float                                   time = 0.0f;
+			float                                   duration = 1.0f;
+			float                                   side = 1.0f;
+		};
+		std::vector<Soul> g_flying;  // main thread
+
+		void End(Soul& a_soul)
+		{
+			if (a_soul.effect) {
+				if (a_soul.effect->particleObject) {
+					a_soul.effect->particleObject->SetAppCulled(true);
+				}
+				a_soul.effect->age += a_soul.effect->lifetime;  // the game removes it on its next update
+				a_soul.effect.reset();
+			}
+		}
+
+		void Clear()
+		{
+			for (auto& s : g_flying) {
+				End(s);
+			}
+			g_flying.clear();
+		}
+
+		RE::NiPoint3 Chest(RE::Actor* a_actor)
+		{
+			if (!a_actor->IsPlayerRef()) {
+				if (auto* root = a_actor->Get3D()) {
+					return root->worldBound.center;  // also right for a body on the ground
+				}
+			}
+			auto pos = a_actor->GetPosition();
+			pos.z += 80.0f * a_actor->GetScale();
+			return pos;
+		}
+
+		void Launch(RE::ActorHandle a_body, const RE::NiPoint3& a_from, float a_delay)
+		{
+			if (g_flying.size() >= kMaxSouls) {
+				return;
+			}
+			static bool left = false;
+			left = !left;
+			Soul s;
+			s.body = a_body;
+			s.start = a_from;
+			s.delay = a_delay;
+			s.side = left ? 1.0f : -1.0f;
+			g_flying.push_back(std::move(s));
+		}
+
+		// the whole effect on a dying body
+		void Play(RE::Actor* a_body)
+		{
+			if (!a_body->Is3DLoaded()) {
+				return;
+			}
+			if (s_shield && g_shader) {
+				a_body->ApplyEffectShader(g_shader, s_shieldSeconds);
+			}
+			if (s_flight) {
+				Launch(a_body->GetHandle(), Chest(a_body), s_shield ? s_shieldSeconds * 0.5f : 0.1f);
+			}
+		}
+
+		void Place(RE::NiAVObject* a_root, const char* a_name, const RE::NiPoint3& a_world, float a_scale)
+		{
+			if (auto* node = a_root->GetObjectByName(a_name)) {
+				// the root stands unrotated where it was spawned
+				node->local.translate = a_world - a_root->world.translate;
+				node->local.scale = std::max(a_scale, 0.001f);
+			}
+		}
+
+		// false: finished
+		bool Move(Soul& s, RE::PlayerCharacter* a_player, float a_delta)
+		{
+			if (s.delay > 0.0f) {
+				s.delay -= a_delta;
+				if (s.delay > 0.0f) {
+					return true;
+				}
+				if (const auto body = s.body.get(); body && !body->IsPlayerRef() && body->Is3DLoaded()) {
+					s.start = Chest(body.get());  // the body may have fallen meanwhile
+				}
+				auto* cell = a_player->GetParentCell();
+				if (!cell) {
+					return false;
+				}
+				const float dist = s.start.GetDistance(Chest(a_player));
+				if (dist > 12000.0f) {
+					return false;
+				}
+				s.duration = std::clamp(dist / 450.0f, 0.9f, 2.2f);
+				s.effect.reset(RE::BSTempEffectParticle::Spawn(cell, 15.0f, kModel, RE::NiMatrix3(), s.start, 1.0f, 7, nullptr));
+				return s.effect != nullptr;
+			}
+			if (!s.effect) {
+				return false;
+			}
+			auto* root = s.effect->particleObject.get();
+			if (!root) {
+				s.waited += a_delta;  // the model is still being loaded
+				return s.waited < 3.0f;
+			}
+			if (s.time <= 0.0f) {
+				RE::NiUpdateData first{};
+				root->Update(first);  // its place in the world must be known before the parts are placed
+			}
+			s.time += a_delta;
+			const float t = std::min(s.time / s.duration, 1.0f);
+			const auto  to = Chest(a_player);
+			const float dist = s.start.GetDistance(to);
+			const float go = std::pow(t, 1.5f);  // slow at first, as if torn loose
+			auto        pos = s.start + (to - s.start) * go;
+			pos.z += std::sin(RE::NI_PI * t) * std::clamp(dist * 0.15f, 25.0f, 110.0f);
+			RE::NiPoint3 across{ -(to.y - s.start.y), to.x - s.start.x, 0.0f };
+			if (const float l = across.Length(); l > 1.0f) {
+				pos += across * (s.side * std::sin(t * 9.0f) * (1.0f - t) * std::clamp(dist * 0.06f, 8.0f, 35.0f) / l);
+			}
+			if (s.path.empty() || s.path.back().GetDistance(pos) > 0.5f) {
+				s.path.push_back(pos);
+			}
+			// after the head has arrived the tail runs into the player too
+			const float after = std::max(0.0f, s.time - s.duration);
+			if (after > 0.4f) {
+				return false;
+			}
+			const float born = std::min(1.0f, s.time / 0.2f);
+			const float head = after > 0.0f ? std::max(0.0f, 1.0f - after / 0.15f) * 0.5f : 1.0f - 0.5f * std::clamp((t - 0.75f) / 0.25f, 0.0f, 1.0f);
+			const float pulse = 1.0f + 0.12f * std::sin(s.time * 14.0f);
+			Place(root, "Core", pos, born * head * pulse);
+			Place(root, "Swirl", pos, born * head * (1.15f - 0.1f * pulse));
+
+			// the tail: points on the way the head came, at even distances
+			const float shrink = after > 0.0f ? 1.0f - after / 0.4f : 1.0f;
+			std::size_t i = s.path.size() - 1;
+			float       need = kTailStep * shrink;
+			auto        at = s.path[i];
+			for (int k = 0; k < kTail; ++k) {
+				float left = need;
+				while (i > 0) {
+					const float step = at.GetDistance(s.path[i - 1]);
+					if (step >= left) {
+						at = at + (s.path[i - 1] - at) * (left / std::max(step, 0.001f));
+						left = 0.0f;
+						break;
+					}
+					left -= step;
+					at = s.path[--i];
+				}
+				char name[8];
+				std::snprintf(name, sizeof(name), "Tail%02d", k);
+				Place(root, name, at, left > 0.0f ? 0.001f : born * shrink);  // no way behind it yet: hidden
+			}
+			if (auto* fade = root->AsFadeNode()) {
+				fade->GetRuntimeData().currentFade = 1.0f;
+			}
+			RE::NiUpdateData data{};
+			root->Update(data);
+			return true;
+		}
+
+		void Update(RE::PlayerCharacter* a_player, float a_delta)
+		{
+			if (g_flying.empty()) {
+				return;
+			}
+			std::erase_if(g_flying, [&](Soul& s) {
+				if (Move(s, a_player, a_delta)) {
+					return false;
+				}
+				End(s);
+				return true;
+			});
+		}
+
+		// for the button in the menu: a shield around the player, and a soul coming from in front
+		void Demo()
+		{
+			auto* p = RE::PlayerCharacter::GetSingleton();
+			if (!p || !p->Is3DLoaded()) {
+				return;
+			}
+			if (s_shield && g_shader) {
+				p->ApplyEffectShader(g_shader, s_shieldSeconds);
+			}
+			if (s_flight) {
+				auto        from = Chest(p);
+				const float a = p->GetAngleZ();
+				from.x += std::sin(a) * 500.0f;
+				from.y += std::cos(a) * 500.0f;
+				Launch({}, from, 0.3f);
+			}
+		}
+	}
+
 	// ---------------------------------------------------------------- hooks
 	struct CastSpellImmediate
 	{
@@ -463,8 +746,11 @@ namespace
 		static void thunk(RE::PlayerCharacter* a_this, float a_delta)
 		{
 			func(a_this, a_delta);
-			if (g_ready && s_soulsOn) {
-				PollHeld(a_this);
+			if (g_ready) {
+				if (s_soulsOn) {
+					PollHeld(a_this);
+				}
+				Visual::Update(a_this, a_delta);
 			}
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -544,6 +830,9 @@ namespace
 			SetSouls(before + gain);
 			logger::info("soul of {} ({}level {}): +{}, now {}", a_victim->GetName(), boss ? "boss, " : "", a_victim->GetLevel(), g_souls - before,
 				g_souls.load());
+			if (g_souls > before) {
+				Visual::Play(a_victim);
+			}
 			if (g_souls == before) {
 				Notice(std::format("The grimoire is full ({} souls).", before));
 			} else {
@@ -618,6 +907,24 @@ namespace
 			}
 			save |= IsItemDeactivatedAfterEdit();
 
+			SeparatorText("The captured soul");
+			save |= Check("Green shield around the dying body", s_shield);
+			save |= Check("The soul flies to me", s_flight);
+			float shield = s_shieldSeconds;
+			SetNextItemWidth(GetFontSize() * 14);
+			if (SliderFloat("Seconds the shield lasts", &shield, 0.5f, 5.0f, "%.1f")) {
+				s_shieldSeconds = std::clamp(shield, 0.5f, 5.0f);
+			}
+			save |= IsItemDeactivatedAfterEdit();
+			if (Button("Show me")) {
+				SKSE::GetTaskInterface()->AddTask([] {
+					Visual::ApplyShaderTimes();
+					Visual::Demo();
+				});
+			}
+			SameLine();
+			TextDisabled("Close the menu to see it.");
+
 			SeparatorText("No instant kills");
 			save |= Check("Limit the killing blows", s_capOn);
 			TextDisabled("Wave, Marionette, Soul Reap, Death Pact and Hands of the Grave. An enemy at or below this health still dies.");
@@ -630,6 +937,7 @@ namespace
 				SetSouls(g_souls);  // a smaller book spills what no longer fits
 				g_status = SaveSettings() ? "Saved." : "Could not write ForbiddenWitchcraftSoulPrice.ini";
 				QueueRefresh();
+				SKSE::GetTaskInterface()->AddTask([] { Visual::ApplyShaderTimes(); });
 			}
 			if (!g_status.empty()) {
 				Text("%s", g_status.c_str());
@@ -652,6 +960,7 @@ namespace
 		g_hold[0] = {};
 		g_hold[1] = {};
 		g_exec.clear();
+		Visual::Clear();
 	}
 
 	void OnLoad(SKSE::SerializationInterface* a_intfc)
@@ -710,6 +1019,7 @@ namespace
 			auto* events = RE::ScriptEventSourceHolder::GetSingleton();
 			events->AddEventSink<RE::TESSpellCastEvent>(&g_castSink);
 			events->AddEventSink<RE::TESDeathEvent>(&g_deathSink);
+			Visual::Prepare();
 			g_ready = true;
 			RefreshTexts();
 			logger::info("ready");
@@ -726,7 +1036,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("Forbidden Witchcraft - Soul Price 2 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("Forbidden Witchcraft - Soul Price 3 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('FWSP');
