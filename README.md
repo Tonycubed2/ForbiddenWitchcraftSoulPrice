@@ -7,7 +7,7 @@ A Skyrim SE/AE SKSE plugin by tonycubed2. An add-on for [Marvellite - Forbidden 
 - **Souls:** while you carry The Whispering Grimoire, every monster or person you kill stores a soul in it: 1 for a normal enemy, 5 for a dungeon boss, dragon, giant or anyone more than 25% above your level. Peaceful animals, summoned creatures and raised bodies give nothing. The book holds up to 100.
 - **Spells cost souls:** from 1 to 15 each. Without enough souls the cast is refused and a message says why. Held spells take 1 more soul every 5 seconds.
 - **No instant kills:** a killing blow takes at most 50% of a normal enemy's full health, or 25% of a boss's. An enemy at or below that still dies. Bosses take 40% less damage from all of these spells.
-- **The captured soul:** a green shield closes around the dying enemy for a moment, then its soul leaves the body and flies to you. Both can be turned off.
+- **The captured soul:** a green shield closes around the dying enemy for a moment, then its soul leaves the body and flies to you. Both can be turned off, and their brightness can be changed.
 - Everything has a slider in the F1 menu (SKSE Menu Framework) and a line in `ForbiddenWitchcraftSoulPrice.ini`.
 
 ## Requirements

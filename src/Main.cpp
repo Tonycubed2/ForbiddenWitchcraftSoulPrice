@@ -29,7 +29,7 @@
 #undef GetObject
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 3, 0, 0, 0 },
+	.Version = REL::Version{ 4, 0, 0, 0 },
 	.Name = "ForbiddenWitchcraftSoulPrice"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -88,6 +88,7 @@ namespace
 	std::atomic<bool>  s_shield{ true };
 	std::atomic<bool>  s_flight{ true };
 	std::atomic<float> s_shieldSeconds{ 1.5f };
+	std::atomic<int>   s_brightness{ 100 };  // % of the shield and the flying soul
 	std::atomic<int>   s_cap{ 50 };       // % of full health
 	std::atomic<int>   s_capBoss{ 25 };
 	std::atomic<int>   s_bossDamage{ 60 };  // % of all the mod's damage
@@ -113,6 +114,7 @@ namespace
 		s_shield = ini.GetBoolValue("Visuals", "bShield", true);
 		s_flight = ini.GetBoolValue("Visuals", "bFlyingSoul", true);
 		s_shieldSeconds = std::clamp(static_cast<float>(ini.GetDoubleValue("Visuals", "fShieldSeconds", 1.5)), 0.5f, 5.0f);
+		s_brightness = num("Visuals", "iBrightnessPercent", 100, 10, 300);
 		s_capOn = ini.GetBoolValue("Damage", "bNoInstantKills", true);
 		s_cap = num("Damage", "iKillingBlowPercent", 50, 5, 100);
 		s_capBoss = num("Damage", "iKillingBlowPercentBoss", 25, 5, 100);
@@ -139,6 +141,7 @@ namespace
 		put("Visuals", "bShield", s_shield);
 		put("Visuals", "bFlyingSoul", s_flight);
 		ini.SetDoubleValue("Visuals", "fShieldSeconds", s_shieldSeconds);
+		put("Visuals", "iBrightnessPercent", s_brightness);
 		put("Damage", "bNoInstantKills", s_capOn);
 		put("Damage", "iKillingBlowPercent", s_cap);
 		put("Damage", "iKillingBlowPercentBoss", s_capBoss);
@@ -416,8 +419,16 @@ namespace
 
 		RE::TESEffectShader* g_shader = nullptr;
 
-		// the times follow the slider, so the shield fades out by itself (main thread)
-		void ApplyShaderTimes()
+		RE::Color Green(int a_r, int a_g, int a_b, float a_bright)
+		{
+			// never past the point where green is full: the colour would turn into another one
+			const float f = std::min(a_bright, 255.0f / static_cast<float>(std::max({ a_r, a_g, a_b })));
+			auto        c = [f](int v) { return static_cast<std::uint8_t>(std::clamp(static_cast<float>(v) * f, 0.0f, 255.0f)); };
+			return RE::Color(c(a_r), c(a_g), c(a_b), 0);
+		}
+
+		// time and brightness follow the sliders (main thread)
+		void ApplyShaderLook()
 		{
 			if (!g_shader) {
 				return;
@@ -433,6 +444,14 @@ namespace
 			d.particleShaderParticleBirthRampUpTime = in;
 			d.particleShaderFullParticleBirthTime = std::max(0.05f, full - 0.2f);
 			d.particleShaderParticleBirthRampDownTime = 0.2f;
+
+			// the swirl: its colour keys have a scale the game does not limit; the rim: only its colour; the shards: colorScale
+			const float bright = s_brightness / 100.0f;
+			d.fillTextureEffectColorKeyScaleTimeColorKey1Scale = 1.0f * bright;
+			d.fillTextureEffectColorKeyScaleTimeColorKey2Scale = 2.0f * bright;
+			d.fillTextureEffectColorKeyScaleTimeColorKey3Scale = 1.25f * bright;
+			d.edgeEffectColor = Green(30, 200, 85, bright);
+			d.colorScale = 1.25f * bright;
 		}
 
 		void Prepare()
@@ -458,14 +477,13 @@ namespace
 			d.fillTextureEffectColorKey3 = RE::Color(20, 150, 60, 0);
 			d.fillTextureEffectFullAlphaRatio = 0.8f;
 			d.fillTextureEffectPersistentAlphaRatio = 0.0f;
-			d.edgeEffectColor = RE::Color(30, 200, 85, 0);
 			d.edgeEffectFullAlphaRatio = 1.0f;
 			d.edgeEffectPersistentAlphaRatio = 0.0f;
 			d.colorKey1 = RE::Color(60, 255, 130, 0);
 			d.colorKey2 = RE::Color(190, 255, 210, 0);
 			d.colorKey3 = RE::Color(40, 200, 90, 0);
 			g_shader = ours;
-			ApplyShaderTimes();
+			ApplyShaderLook();
 		}
 
 		struct Soul
@@ -542,6 +560,32 @@ namespace
 			}
 		}
 
+		// the brightness of the soul: the colour scale of its materials, always counted from the values in the model
+		void SetBrightness(RE::NiAVObject* a_root)
+		{
+			const float bright = s_brightness / 100.0f;
+			RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geometry) -> RE::BSVisit::BSVisitControl {
+				const std::string_view name = a_geometry->name.c_str() ? a_geometry->name.c_str() : "";
+				const float            base = name == "CoreGlow" ? 1.2f : name == "CoreHeart" ? 1.5f : name == "SwirlDisc" ? 1.8f : 1.0f;
+				auto*                  shader = netimmerse_cast<RE::BSEffectShaderProperty*>(a_geometry->GetGeometryRuntimeData().shaderProperty.get());
+				auto*                  old = shader ? skyrim_cast<RE::BSEffectShaderMaterial*>(shader->material) : nullptr;
+				if (old) {
+					// a material of its own (the way Precision colours its trails)
+					if (auto* fresh = static_cast<RE::BSEffectShaderMaterial*>(old->Create())) {
+						fresh->CopyMembers(old);
+						fresh->baseColorScale = base * bright;
+						shader->SetMaterial(fresh, false);  // copies it
+						fresh->~BSEffectShaderMaterial();
+						RE::free(fresh);
+						if (auto* now = skyrim_cast<RE::BSEffectShaderMaterial*>(shader->material)) {
+							now->baseColorScale = base * bright;
+						}
+					}
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+		}
+
 		void Place(RE::NiAVObject* a_root, const char* a_name, const RE::NiPoint3& a_world, float a_scale)
 		{
 			if (auto* node = a_root->GetObjectByName(a_name)) {
@@ -585,6 +629,7 @@ namespace
 			if (s.time <= 0.0f) {
 				RE::NiUpdateData first{};
 				root->Update(first);  // its place in the world must be known before the parts are placed
+				SetBrightness(root);
 			}
 			s.time += a_delta;
 			const float t = std::min(s.time / s.duration, 1.0f);
@@ -916,9 +961,10 @@ namespace
 				s_shieldSeconds = std::clamp(shield, 0.5f, 5.0f);
 			}
 			save |= IsItemDeactivatedAfterEdit();
+			save |= Slide("Brightness", s_brightness, 10, 300, "%d%%");
 			if (Button("Show me")) {
 				SKSE::GetTaskInterface()->AddTask([] {
-					Visual::ApplyShaderTimes();
+					Visual::ApplyShaderLook();
 					Visual::Demo();
 				});
 			}
@@ -937,7 +983,7 @@ namespace
 				SetSouls(g_souls);  // a smaller book spills what no longer fits
 				g_status = SaveSettings() ? "Saved." : "Could not write ForbiddenWitchcraftSoulPrice.ini";
 				QueueRefresh();
-				SKSE::GetTaskInterface()->AddTask([] { Visual::ApplyShaderTimes(); });
+				SKSE::GetTaskInterface()->AddTask([] { Visual::ApplyShaderLook(); });
 			}
 			if (!g_status.empty()) {
 				Text("%s", g_status.c_str());
@@ -1036,7 +1082,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("Forbidden Witchcraft - Soul Price 3 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("Forbidden Witchcraft - Soul Price 4 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('FWSP');
