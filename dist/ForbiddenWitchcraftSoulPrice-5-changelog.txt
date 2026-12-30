@@ -1,0 +1,4 @@
+New optional feature, off by default: feed filled grand and black soul gems to The Whispering Grimoire. Turn it on in the F1 menu, under "Soul gems".
+Read the grimoire and close it. A window asks which gem to feed: a grand soul gem gives 4 souls, a black one 8. The gem is destroyed and its soul flies to you.
+Up to 3 gems per game day. Only gems that hold a grand soul are accepted, never Azura's Star or the Black Star.
+The F1 menu has sliders for the souls per grand gem, the souls per black gem and the gems per day.

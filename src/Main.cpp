@@ -19,6 +19,9 @@
 //       the shape of the vanilla ShieldSpellFXS in green. A real record is used, so a save made meanwhile stays valid.
 //     - the soul is Meshes\ForbiddenWitchcraftSoulPrice\Soul.nif (made for this add-on, vanilla textures), spawned with
 //       BSTempEffectParticle::Spawn and moved every frame.
+// 4. SOUL GEMS (version 5, off by default). After the grimoire was read and closed, a message box offers to feed it a filled
+//    grand or black soul gem. The gem is destroyed. "Black" is the record flag 0x20000 (can hold a person's soul); stars that
+//    refill carry the keyword ReusableSoulGem and are never taken.
 #include "PCH.h"
 
 #include <SimpleIni.h>
@@ -29,7 +32,7 @@
 #undef GetObject
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 4, 0, 0, 0 },
+	.Version = REL::Version{ 5, 0, 0, 0 },
 	.Name = "ForbiddenWitchcraftSoulPrice"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -89,6 +92,10 @@ namespace
 	std::atomic<bool>  s_flight{ true };
 	std::atomic<float> s_shieldSeconds{ 1.5f };
 	std::atomic<int>   s_brightness{ 100 };  // % of the shield and the flying soul
+	std::atomic<bool>  s_gems{ false };
+	std::atomic<int>   s_gemGrand{ 4 };
+	std::atomic<int>   s_gemBlack{ 8 };
+	std::atomic<int>   s_gemsPerDay{ 3 };
 	std::atomic<int>   s_cap{ 50 };       // % of full health
 	std::atomic<int>   s_capBoss{ 25 };
 	std::atomic<int>   s_bossDamage{ 60 };  // % of all the mod's damage
@@ -115,6 +122,10 @@ namespace
 		s_flight = ini.GetBoolValue("Visuals", "bFlyingSoul", true);
 		s_shieldSeconds = std::clamp(static_cast<float>(ini.GetDoubleValue("Visuals", "fShieldSeconds", 1.5)), 0.5f, 5.0f);
 		s_brightness = num("Visuals", "iBrightnessPercent", 100, 10, 300);
+		s_gems = ini.GetBoolValue("SoulGems", "bFeedSoulGems", false);
+		s_gemGrand = num("SoulGems", "iSoulsPerGrandGem", 4, 1, 50);
+		s_gemBlack = num("SoulGems", "iSoulsPerBlackGem", 8, 1, 50);
+		s_gemsPerDay = num("SoulGems", "iGemsPerDay", 3, 1, 50);
 		s_capOn = ini.GetBoolValue("Damage", "bNoInstantKills", true);
 		s_cap = num("Damage", "iKillingBlowPercent", 50, 5, 100);
 		s_capBoss = num("Damage", "iKillingBlowPercentBoss", 25, 5, 100);
@@ -142,6 +153,10 @@ namespace
 		put("Visuals", "bFlyingSoul", s_flight);
 		ini.SetDoubleValue("Visuals", "fShieldSeconds", s_shieldSeconds);
 		put("Visuals", "iBrightnessPercent", s_brightness);
+		put("SoulGems", "bFeedSoulGems", s_gems);
+		put("SoulGems", "iSoulsPerGrandGem", s_gemGrand);
+		put("SoulGems", "iSoulsPerBlackGem", s_gemBlack);
+		put("SoulGems", "iGemsPerDay", s_gemsPerDay);
 		put("Damage", "bNoInstantKills", s_capOn);
 		put("Damage", "iKillingBlowPercent", s_cap);
 		put("Damage", "iKillingBlowPercentBoss", s_capBoss);
@@ -719,6 +734,212 @@ namespace
 		}
 	}
 
+	// ---------------------------------------------------------------- soul gems fed to the grimoire (main thread)
+	namespace Gems
+	{
+		int  g_day = -1;  // the game day the count belongs to
+		int  g_fed = 0;   // gems fed that day
+		bool g_reading = false;
+		bool g_asking = false;
+
+		struct Gem
+		{
+			RE::TESBoundObject* form = nullptr;
+			RE::ExtraDataList*  extra = nullptr;  // set when the soul is in the item and not in its form
+			int                 count = 0;        // all gems of this kind
+		};
+
+		bool Fits(RE::TESBoundObject& a_object, bool a_black)
+		{
+			if (!a_object.Is(RE::FormType::SoulGem)) {
+				return false;
+			}
+			auto* gem = static_cast<RE::TESSoulGem*>(&a_object);
+			if (gem->GetMaximumCapacity() != RE::SOUL_LEVEL::kGrand || gem->CanHoldNPCSoul() != a_black) {
+				return false;
+			}
+			static auto* reusable = RE::TESForm::LookupByID<RE::BGSKeyword>(0x000ED2F1);  // Azura's Star, the Black Star
+			return !(reusable && gem->HasKeyword(reusable));
+		}
+
+		// a gem that holds a grand soul
+		Gem Find(RE::PlayerCharacter* a_player, bool a_black)
+		{
+			Gem        best;
+			const auto items = a_player->GetInventory([a_black](RE::TESBoundObject& o) { return Fits(o, a_black); });
+			for (const auto& [form, item] : items) {
+				const auto& [count, entry] = item;
+				if (count <= 0 || !entry || entry->IsQuestObject()) {
+					continue;
+				}
+				if (static_cast<RE::TESSoulGem*>(form)->GetContainedSoul() == RE::SOUL_LEVEL::kGrand) {
+					best.form = form;
+					best.extra = nullptr;
+					best.count += count;
+				} else if (entry->extraLists) {
+					for (auto* x : *entry->extraLists) {
+						if (x && x->GetSoulLevel() == RE::SOUL_LEVEL::kGrand) {
+							if (!best.form) {
+								best.form = form;
+								best.extra = x;
+							}
+							best.count += std::max(1, static_cast<int>(x->GetCount()));
+						}
+					}
+				}
+			}
+			return best;
+		}
+
+		int LeftToday()
+		{
+			auto*     calendar = RE::Calendar::GetSingleton();
+			const int today = calendar ? static_cast<int>(calendar->GetDaysPassed()) : 0;
+			if (today != g_day) {
+				g_day = today;
+				g_fed = 0;
+			}
+			return std::max(0, s_gemsPerDay - g_fed);
+		}
+
+		void Ask();
+
+		void Feed(bool a_black)
+		{
+			auto*     p = RE::PlayerCharacter::GetSingleton();
+			const int gain = a_black ? s_gemBlack : s_gemGrand;
+			if (!g_ready || !s_gems || !s_soulsOn || !p || LeftToday() <= 0 || g_souls + gain > s_max || !CarriesGrimoire()) {
+				return;
+			}
+			const auto gem = Find(p, a_black);
+			if (!gem.form) {
+				return;
+			}
+			const std::string name = gem.form->GetName();
+			p->RemoveItem(gem.form, 1, RE::ITEM_REMOVE_REASON::kRemove, gem.extra, nullptr);
+			if (Find(p, a_black).count >= gem.count) {
+				logger::error("{} ({:08X}) could not be taken: no souls given", name, gem.form->GetFormID());
+				return;
+			}
+			RE::SendUIMessage::SendInventoryUpdateMessage(p, gem.form);  // an open inventory shows the new count
+			++g_fed;
+			SetSouls(g_souls + gain);
+			logger::info("fed {} ({:08X}): +{}, now {}; {} more today", name, gem.form->GetFormID(), gain, g_souls.load(), LeftToday());
+			Notice(std::format("The grimoire drinks the gem: {} soul{}. It holds {}.", gain, gain == 1 ? "" : "s", g_souls.load()));
+			if (s_flight && p->Is3DLoaded()) {
+				auto        from = Visual::Chest(p);  // seen when the menus are closed
+				const float a = p->GetAngleZ();
+				from.x += std::sin(a) * 260.0f;
+				from.y += std::cos(a) * 260.0f;
+				Visual::Launch({}, from, 0.3f + 0.4f * static_cast<float>(Visual::g_flying.size()));
+			}
+			Ask();  // another one?
+		}
+
+		class Answer final : public RE::IMessageBoxCallback
+		{
+		public:
+			explicit Answer(std::vector<int> a_kinds) :
+				kinds_(std::move(a_kinds))
+			{}
+			~Answer() override = default;
+
+			void Run(std::uint8_t a_button) override
+			{
+				const int kind = a_button < kinds_.size() ? kinds_[a_button] : -1;
+				SKSE::GetTaskInterface()->AddTask([kind] {
+					g_asking = false;
+					if (kind >= 0) {
+						Feed(kind == 1);
+					}
+				});
+			}
+
+		private:
+			std::vector<int> kinds_;  // what each button feeds: 0 grand, 1 black
+		};
+
+		void Ask()
+		{
+			auto* p = RE::PlayerCharacter::GetSingleton();
+			if (g_asking || !g_ready || !s_gems || !s_soulsOn || !p || p->IsDead() || !CarriesGrimoire()) {
+				return;
+			}
+			const auto grand = Find(p, false);
+			const auto black = Find(p, true);
+			if (!grand.form && !black.form) {
+				return;
+			}
+			const int left = LeftToday();
+			if (left <= 0) {
+				Notice("The grimoire will take no more soul gems today.");
+				return;
+			}
+			const int                room = s_max - g_souls;
+			std::vector<std::string> buttons;
+			std::vector<int>         kinds;
+			if (grand.form && s_gemGrand <= room) {
+				buttons.push_back(std::format("Grand (+{})", s_gemGrand.load()));
+				kinds.push_back(0);
+			}
+			if (black.form && s_gemBlack <= room) {
+				buttons.push_back(std::format("Black (+{})", s_gemBlack.load()));
+				kinds.push_back(1);
+			}
+			if (kinds.empty()) {
+				Notice(std::format("The grimoire has no room for a soul gem ({} of {} souls).", g_souls.load(), s_max.load()));
+				return;
+			}
+			buttons.emplace_back("Not now");
+
+			// built the way the game builds its own message boxes
+			auto* factory = RE::MessageDataFactoryManager::GetSingleton();
+			auto* creator = factory ? factory->GetCreator<RE::MessageBoxData>(RE::BSFixedString{ RE::MessageBoxData::CLASS_NAME }) : nullptr;
+			auto* data = creator ? creator->Create() : nullptr;
+			if (!data) {
+				logger::error("could not create the soul gem window");
+				return;
+			}
+			const auto body = std::format("Feed a filled soul gem to The Whispering Grimoire? The gem is destroyed.\n\nSouls stored: {} of {}\nYou carry: {} grand, {} black\nGems it still takes today: {}",
+				g_souls.load(), s_max.load(), grand.count, black.count, left);
+			data->bodyText = body.c_str();
+			for (const auto& b : buttons) {
+				data->buttonText.push_back(RE::BSString{ b.c_str() });
+			}
+			data->callback = RE::BSTSmartPointer<RE::IMessageBoxCallback>{ new Answer(std::move(kinds)) };
+			data->buttonPressOffset = 0;
+			data->warningType = 10;
+			g_asking = true;
+			RE::MessageBoxMenu::QueueMessage(data);
+		}
+
+		class MenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+			{
+				if (!a_event || a_event->menuName != RE::BookMenu::MENU_NAME) {
+					return RE::BSEventNotifyControl::kContinue;
+				}
+				if (a_event->opening) {
+					g_asking = false;  // a window that never came must not block the next one
+					g_reading = std::ranges::find(g_books, RE::BookMenu::GetTargetForm()) != g_books.end();
+				} else if (std::exchange(g_reading, false) && s_gems) {
+					SKSE::GetTaskInterface()->AddTask([] { Ask(); });
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		} g_menuSink;
+
+		void Reset()
+		{
+			g_day = -1;
+			g_fed = 0;
+			g_reading = false;
+			g_asking = false;
+		}
+	}
+
 	// ---------------------------------------------------------------- hooks
 	struct CastSpellImmediate
 	{
@@ -952,6 +1173,16 @@ namespace
 			}
 			save |= IsItemDeactivatedAfterEdit();
 
+			SeparatorText("Soul gems (optional)");
+			save |= Check("Feed filled grand and black soul gems to the grimoire", s_gems);
+			TextDisabled("Read the grimoire and close it: a window asks which gem to feed. The gem is destroyed.");
+			if (s_gems) {
+				save |= Slide("Souls from a grand soul gem", s_gemGrand, 1, 50);
+				save |= Slide("Souls from a black soul gem", s_gemBlack, 1, 50);
+				save |= Slide("Gems per game day", s_gemsPerDay, 1, 50);
+				TextDisabled("Only gems holding a grand soul. Never Azura's Star or the Black Star.");
+			}
+
 			SeparatorText("The captured soul");
 			save |= Check("Green shield around the dying body", s_shield);
 			save |= Check("The soul flies to me", s_flight);
@@ -993,11 +1224,16 @@ namespace
 
 	// ---------------------------------------------------------------- the co-save
 	constexpr std::uint32_t kRecord = 'SOUL';
+	constexpr std::uint32_t kGemRecord = 'GEMS';  // a record of its own: older versions skip it
 
 	void OnSave(SKSE::SerializationInterface* a_intfc)
 	{
 		if (a_intfc->OpenRecord(kRecord, 1)) {
 			a_intfc->WriteRecordData(static_cast<std::int32_t>(g_souls.load()));
+		}
+		if (a_intfc->OpenRecord(kGemRecord, 1)) {
+			a_intfc->WriteRecordData(static_cast<std::int32_t>(Gems::g_day));
+			a_intfc->WriteRecordData(static_cast<std::int32_t>(Gems::g_fed));
 		}
 	}
 
@@ -1007,6 +1243,7 @@ namespace
 		g_hold[1] = {};
 		g_exec.clear();
 		Visual::Clear();
+		Gems::Reset();
 	}
 
 	void OnLoad(SKSE::SerializationInterface* a_intfc)
@@ -1016,6 +1253,12 @@ namespace
 			std::int32_t v = 0;
 			if (type == kRecord && version == 1 && a_intfc->ReadRecordData(v) == sizeof(v)) {
 				g_souls = std::clamp(static_cast<int>(v), 0, s_max.load());
+			} else if (type == kGemRecord && version == 1) {
+				std::int32_t day = 0, fed = 0;
+				if (a_intfc->ReadRecordData(day) == sizeof(day) && a_intfc->ReadRecordData(fed) == sizeof(fed)) {
+					Gems::g_day = day;
+					Gems::g_fed = std::max(0, static_cast<int>(fed));
+				}
 			}
 		}
 		logger::info("loaded: {} souls in the grimoire", g_souls.load());
@@ -1065,6 +1308,9 @@ namespace
 			auto* events = RE::ScriptEventSourceHolder::GetSingleton();
 			events->AddEventSink<RE::TESSpellCastEvent>(&g_castSink);
 			events->AddEventSink<RE::TESDeathEvent>(&g_deathSink);
+			if (auto* ui = RE::UI::GetSingleton()) {
+				ui->AddEventSink<RE::MenuOpenCloseEvent>(&Gems::g_menuSink);
+			}
 			Visual::Prepare();
 			g_ready = true;
 			RefreshTexts();
@@ -1082,7 +1328,7 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	logger::info("Forbidden Witchcraft - Soul Price 4 loading; game runtime {}", REL::Module::get().version().string());
+	logger::info("Forbidden Witchcraft - Soul Price 5 loading; game runtime {}", REL::Module::get().version().string());
 	LoadSettings();
 	auto* ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID('FWSP');

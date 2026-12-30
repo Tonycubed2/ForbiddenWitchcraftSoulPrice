@@ -8,6 +8,7 @@ A Skyrim SE/AE SKSE plugin by tonycubed2. [Download on Nexus Mods](https://www.n
 - **Spells cost souls:** from 1 to 15 each. Without enough souls the cast is refused and a message says why. Held spells take 1 more soul every 5 seconds.
 - **No instant kills:** a killing blow takes at most 50% of a normal enemy's full health, or 25% of a boss's. An enemy at or below that still dies. Bosses take 40% less damage from all of these spells.
 - **The captured soul:** a green shield closes around the dying enemy for a moment, then its soul leaves the body and flies to you. Both can be turned off, and their brightness can be changed.
+- **Soul gems (optional, off by default):** read the grimoire and close it, and a window offers to feed it a filled grand soul gem (4 souls) or black soul gem (8 souls). The gem is destroyed. Up to 3 gems per game day, only gems that hold a grand soul, never Azura's Star or the Black Star.
 - Everything has a slider in the F1 menu (SKSE Menu Framework) and a line in `ForbiddenWitchcraftSoulPrice.ini`.
 
 ## Requirements
